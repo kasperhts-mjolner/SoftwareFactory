@@ -44,14 +44,14 @@ jobs:
           prompt: |
             Read .github/agents/planning.md and follow its instructions.
             The cluster is in .agent/issue.json.
-            Write the spec to specs/issue-${{ github.event.issue.number }}.md
-            using .github/agents/spec-template.md. Do not change any other file.
+            Follow .github/agents/spec-template.md and return the full spec
+            as markdown in spec_markdown. Do not write or change any files.
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 40
             --permission-mode default
-            --allowedTools Read,Glob,Grep,Write
-            --json-schema '{"type":"object","properties":{"title":{"type":"string"},"needs_human":{"type":"boolean"},"open_questions":{"type":"array","items":{"type":"string"}}},"required":["title","needs_human"]}'
+            --allowedTools Read,Glob,Grep
+            --json-schema '{"type":"object","properties":{"title":{"type":"string"},"spec_markdown":{"type":"string"},"needs_human":{"type":"boolean"},"open_questions":{"type":"array","items":{"type":"string"}}},"required":["title","spec_markdown","needs_human"]}'
 
       - name: Open spec pull request
         env:
@@ -60,17 +60,20 @@ jobs:
           RESULT: ${{ steps.plan.outputs.structured_output }}
           BASE: ${{ github.event.repository.default_branch }}
         run: |
+          [[ -z "${RESULT:-}" ]] && RESULT='{}'
           spec="specs/issue-${ISSUE}.md"
+          mkdir -p specs
+          jq -r '.spec_markdown // empty' <<<"$RESULT" > "$spec"
           if [[ ! -s "$spec" ]]; then
-            echo "The agent did not write $spec" >&2
+            echo "The agent returned no spec" >&2
             exit 1
           fi
 
-          [[ -z "${RESULT:-}" ]] && RESULT='{}'
           title=$(jq -r '.title // "Spec"' <<<"$RESULT")
           needs_human=$(jq -r '.needs_human // false' <<<"$RESULT")
           branch="spec/issue-${ISSUE}"
 
+          # The Claude action points git at its own token and revokes it when done.
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "planning-agent"
           git config user.email "planning-agent@users.noreply.github.com"
