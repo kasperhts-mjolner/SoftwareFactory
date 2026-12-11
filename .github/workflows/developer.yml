@@ -1,0 +1,139 @@
+name: Developer agent
+
+# Runs when the "ready-for-dev" label is added to an issue.
+# Result: code on branch dev/issue-<n>, a pull request for it, and the issue
+# label moves to "in-review". If the agent needs help, the PR and the issue
+# also get "needs-human".
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  develop:
+    if: github.event.label.name == 'ready-for-dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check for an approved spec
+        env:
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          if [[ ! -s "specs/issue-${ISSUE}.md" ]]; then
+            echo "No approved spec at specs/issue-${ISSUE}.md" >&2
+            exit 1
+          fi
+
+      - name: Export issue for the agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          mkdir -p .agent
+          gh issue view "$ISSUE" --json number,title,body,labels,comments > .agent/issue.json
+
+      - name: Run Developer agent
+        id: dev
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agents/developer.md and follow its instructions.
+            The approved spec is specs/issue-${{ github.event.issue.number }}.md.
+            The original feedback cluster is in .agent/issue.json.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 80
+            --permission-mode acceptEdits
+            --allowedTools "Read,Glob,Grep,Write,Edit,Bash(npm run lint:*),Bash(npm run test:*),Bash(npm run build:*),Bash(npx vitest:*)"
+            --json-schema '{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"needs_human":{"type":"boolean"},"questions":{"type":"array","items":{"type":"string"}}},"required":["title","summary","needs_human"]}'
+
+      - name: Commit, push and open pull request
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          ISSUE: ${{ github.event.issue.number }}
+          RESULT: ${{ steps.dev.outputs.structured_output }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          [[ -z "${RESULT:-}" ]] && RESULT='{}'
+          title=$(jq -r '.title // "Implement spec"' <<<"$RESULT")
+          needs_human=$(jq -r '.needs_human // false' <<<"$RESULT")
+          branch="dev/issue-${ISSUE}"
+
+          rm -rf .agent
+
+          # The agent may not change workflows, prompts or specs.
+          if [[ -n "$(git status --porcelain -- .github specs docs/product)" ]]; then
+            echo "The agent changed protected files:" >&2
+            git status --porcelain -- .github specs docs/product >&2
+            exit 1
+          fi
+          if [[ -z "$(git status --porcelain)" ]]; then
+            echo "The agent made no changes" >&2
+            exit 1
+          fi
+
+          # The Claude action points git at its own token and revokes it when done.
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git config user.name "developer-agent"
+          git config user.email "developer-agent@users.noreply.github.com"
+          git switch -C "$branch"
+          git add -A
+          git commit -m "Implement #${ISSUE}: ${title}"
+          git push --force -u origin "$branch"
+
+          {
+            echo "Implements #${ISSUE}, following \`specs/issue-${ISSUE}.md\`."
+            echo
+            jq -r '.summary // ""' <<<"$RESULT"
+            if [[ "$needs_human" == "true" ]]; then
+              echo
+              echo "**Needs a human:**"
+              jq -r '.questions[]? | "- " + .' <<<"$RESULT"
+            fi
+          } > "$RUNNER_TEMP/pr-body.md"
+
+          pr_url=$(gh pr view "$branch" --json url -q .url 2>/dev/null || \
+            gh pr create --base "$BASE" --head "$branch" \
+              --title "$title" --body-file "$RUNNER_TEMP/pr-body.md" --label agent-pr)
+
+          gh issue comment "$ISSUE" --body "Implementation ready for review: $pr_url"
+          gh issue edit "$ISSUE" --remove-label ready-for-dev --add-label in-review
+          if [[ "$needs_human" == "true" ]]; then
+            gh issue edit "$ISSUE" --add-label needs-human
+            gh pr edit "$branch" --add-label needs-human
+          fi
+
+      - name: Surface failure to a human
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue comment "$ISSUE" --body "Developer agent failed. See $RUN_URL"
+          gh issue edit "$ISSUE" --remove-label ready-for-dev || true
+          gh issue edit "$ISSUE" --add-label needs-human
