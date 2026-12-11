@@ -1,0 +1,110 @@
+name: Planning agent
+
+# Runs when the "planning" label is added to an issue.
+# Result: specs/issue-<n>.md on branch spec/issue-<n>, a pull request for it,
+# and the issue label moves to "spec-review". Merging the PR approves the spec.
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: agent-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.event.label.name == 'planning'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Pushes made with this token trigger workflows on the spec PR.
+          token: ${{ secrets.AGENT_TOKEN }}
+
+      - name: Export issue for the agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          mkdir -p .agent
+          gh issue view "$ISSUE" --json number,title,body,labels,comments > .agent/issue.json
+
+      - name: Run Planning agent
+        id: plan
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agents/planning.md and follow its instructions.
+            The cluster is in .agent/issue.json.
+            Write the spec to specs/issue-${{ github.event.issue.number }}.md
+            using .github/agents/spec-template.md. Do not change any other file.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 40
+            --permission-mode default
+            --allowedTools Read,Glob,Grep,Write
+            --json-schema '{"type":"object","properties":{"title":{"type":"string"},"needs_human":{"type":"boolean"},"open_questions":{"type":"array","items":{"type":"string"}}},"required":["title","needs_human"]}'
+
+      - name: Open spec pull request
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          ISSUE: ${{ github.event.issue.number }}
+          RESULT: ${{ steps.plan.outputs.structured_output }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          spec="specs/issue-${ISSUE}.md"
+          if [[ ! -s "$spec" ]]; then
+            echo "The agent did not write $spec" >&2
+            exit 1
+          fi
+
+          [[ -z "${RESULT:-}" ]] && RESULT='{}'
+          title=$(jq -r '.title // "Spec"' <<<"$RESULT")
+          needs_human=$(jq -r '.needs_human // false' <<<"$RESULT")
+          branch="spec/issue-${ISSUE}"
+
+          git config user.name "planning-agent"
+          git config user.email "planning-agent@users.noreply.github.com"
+          git switch -C "$branch"
+          git add "$spec"
+          git commit -m "Spec for #${ISSUE}: ${title}"
+          git push --force -u origin "$branch"
+
+          pr_url=$(gh pr view "$branch" --json url -q .url 2>/dev/null || \
+            gh pr create --base "$BASE" --head "$branch" \
+              --title "Spec: ${title}" \
+              --body "Spec for #${ISSUE}. Review it, then merge to approve. Merging marks the issue \`ready-for-dev\`.")
+
+          {
+            echo "Spec ready for review: $pr_url"
+            if [[ "$needs_human" == "true" ]]; then
+              echo
+              echo "**Open questions that need a human:**"
+              jq -r '.open_questions[]? | "- " + .' <<<"$RESULT"
+            fi
+          } > comment.md
+          gh issue comment "$ISSUE" --body-file comment.md
+
+          gh issue edit "$ISSUE" --remove-label planning --add-label spec-review
+          if [[ "$needs_human" == "true" ]]; then
+            gh issue edit "$ISSUE" --add-label needs-human
+          fi
+
+      - name: Surface failure to a human
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue comment "$ISSUE" --body "Planning agent failed. See $RUN_URL"
+          gh issue edit "$ISSUE" --remove-label planning || true
+          gh issue edit "$ISSUE" --add-label needs-human

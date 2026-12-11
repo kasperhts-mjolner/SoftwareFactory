@@ -1,0 +1,91 @@
+name: Product Owner agent
+
+# Runs when the "po-review" label is added to an issue.
+# Result: a decision comment, then the label moves to "planning" or "needs-human".
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: agent-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  assess:
+    if: github.event.label.name == 'po-review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Export issue for the agent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          mkdir -p .agent
+          gh issue view "$ISSUE" --json number,title,body,labels,comments > .agent/issue.json
+
+      - name: Run Product Owner agent
+        id: po
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agents/product-owner.md and follow its instructions.
+            The cluster to assess is in .agent/issue.json.
+            Product goals are in docs/product/goals.md.
+          claude_args: |
+            --model claude-sonnet-5-5
+            --max-turns 15
+            --permission-mode default
+            --allowedTools Read,Glob,Grep
+            --json-schema '{"type":"object","properties":{"decision":{"type":"string","enum":["pass","needs_human"]},"summary":{"type":"string"},"checks":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"result":{"type":"string","enum":["pass","flag","fail"]},"reason":{"type":"string"}},"required":["name","result","reason"]}}},"required":["decision","summary","checks"]}'
+
+      - name: Apply decision
+        env:
+          # A personal token, so the label change triggers the Planning workflow.
+          GH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          ISSUE: ${{ github.event.issue.number }}
+          RESULT: ${{ steps.po.outputs.structured_output }}
+        run: |
+          [[ -z "${RESULT:-}" ]] && RESULT='{}'
+          decision=$(jq -r '.decision // empty' <<<"$RESULT")
+          if [[ "$decision" != "pass" && "$decision" != "needs_human" ]]; then
+            decision="needs_human"
+            RESULT='{"decision":"needs_human","summary":"The agent returned no valid decision.","checks":[]}'
+          fi
+
+          {
+            echo "## Product Owner decision: \`$decision\`"
+            echo
+            jq -r '.summary' <<<"$RESULT"
+            echo
+            echo "| Check | Result | Reason |"
+            echo "|---|---|---|"
+            jq -r '.checks[] | "| \(.name) | \(.result) | \(.reason | gsub("\n"; " ") | gsub("\\|"; "/")) |"' <<<"$RESULT"
+          } > comment.md
+
+          gh issue comment "$ISSUE" --body-file comment.md
+          if [[ "$decision" == "pass" ]]; then
+            gh issue edit "$ISSUE" --remove-label po-review --add-label planning
+          else
+            gh issue edit "$ISSUE" --remove-label po-review --add-label needs-human
+          fi
+
+      - name: Surface failure to a human
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue comment "$ISSUE" --body "Product Owner agent failed. See $RUN_URL"
+          gh issue edit "$ISSUE" --remove-label po-review || true
+          gh issue edit "$ISSUE" --add-label needs-human

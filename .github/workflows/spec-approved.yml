@@ -1,0 +1,29 @@
+name: Spec approved
+
+# When a spec PR (branch spec/issue-<n>) is merged, mark the issue ready-for-dev.
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  approve:
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'spec/issue-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+
+    steps:
+      - name: Move issue to ready-for-dev
+        env:
+          # A personal token, so the label change can trigger the dev workflow later.
+          GH_TOKEN: ${{ secrets.AGENT_TOKEN }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          issue="${HEAD_REF#spec/issue-}"
+          gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "Spec approved in $PR_URL"
+          gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --remove-label spec-review || true
+          gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --remove-label needs-human || true
+          gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --add-label ready-for-dev
