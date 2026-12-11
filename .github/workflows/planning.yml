@@ -9,7 +9,7 @@ on:
     types: [labeled]
 
 concurrency:
-  group: agent-issue-${{ github.event.issue.number }}
+  group: ${{ github.workflow }}-issue-${{ github.event.issue.number }}
   cancel-in-progress: false
 
 jobs:
@@ -71,6 +71,7 @@ jobs:
           needs_human=$(jq -r '.needs_human // false' <<<"$RESULT")
           branch="spec/issue-${ISSUE}"
 
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "planning-agent"
           git config user.email "planning-agent@users.noreply.github.com"
           git switch -C "$branch"
